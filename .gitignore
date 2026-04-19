@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+
+# Data files (trop gros pour GitHub)
+*.csv
+survey_results_public.csv
+
+# Model (optionnel - tu peux le garder)
+# skill_match_model.pth
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+
+# Streamlit
+.streamlit/
+
+# Tasks data
+tasks.json
