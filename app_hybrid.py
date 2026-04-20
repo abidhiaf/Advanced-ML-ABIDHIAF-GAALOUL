@@ -1,6 +1,8 @@
 """
-Skill Match Predictor - Version Hybride
-Interface complète avec gestion des tâches personnalisées
+Application Streamlit - Skill Match Predictor
+Version complète avec système hybride et gestion des candidats
+
+Ahmed Abidhiaf & Alaeddine Gaaloul
 """
 
 import streamlit as st
@@ -8,8 +10,8 @@ import torch
 import torch.nn as nn
 import numpy as np
 from task_manager import TaskManager
+from candidate_manager import CandidateManager, format_candidate_for_display
 import plotly.graph_objects as go
-import plotly.express as px
 
 # Configuration de la page
 st.set_page_config(
@@ -18,461 +20,498 @@ st.set_page_config(
     layout="wide"
 )
 
-# CSS personnalisé
-st.markdown("""
-<style>
-    .main-header {
-        font-size: 2.5rem;
-        font-weight: 700;
-        text-align: center;
-        background: linear-gradient(90deg, #667eea 0%, #764ba2 100%);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-        margin-bottom: 0.5rem;
-    }
-    .sub-header {
-        text-align: center;
-        color: #666;
-        margin-bottom: 2rem;
-    }
-    .metric-card {
-        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-        padding: 1.5rem;
-        border-radius: 10px;
-        color: white;
-        text-align: center;
-    }
-    .success-box {
-        background: linear-gradient(135deg, #11998e 0%, #38ef7d 100%);
-        padding: 1.5rem;
-        border-radius: 10px;
-        color: white;
-    }
-    .danger-box {
-        background: linear-gradient(135deg, #eb3349 0%, #f45c43 100%);
-        padding: 1.5rem;
-        border-radius: 10px;
-        color: white;
-    }
-</style>
-""", unsafe_allow_html=True)
+# ============================================================================
+# SESSION STATE INITIALIZATION
+# ============================================================================
 
-# Architecture du modèle
-class SkillMatchNet(nn.Module):
-    def __init__(self, input_size):
-        super(SkillMatchNet, self).__init__()
-        self.network = nn.Sequential(
-            nn.Linear(input_size, 128),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.Dropout(0.3),
-            nn.Linear(64, 1),
-            nn.Sigmoid()
-        )
-    
-    def forward(self, x):
-        return self.network(x)
+if 'last_result' not in st.session_state:
+    st.session_state.last_result = None
+if 'last_skills' not in st.session_state:
+    st.session_state.last_skills = []
+if 'last_years' not in st.session_state:
+    st.session_state.last_years = 0
+if 'last_task' not in st.session_state:
+    st.session_state.last_task = None
 
-# Charger le modèle ML
+# ============================================================================
+# LOAD MODEL
+# ============================================================================
+
 @st.cache_resource
-def load_ml_model():
+def load_model():
     """Charge le modèle PyTorch"""
     try:
-        checkpoint = torch.load('skill_match_model.pth', map_location=torch.device('cpu'), weights_only=False)
+        checkpoint = torch.load('skill_match_model.pth', map_location='cpu', weights_only=False)
         
-        model = SkillMatchNet(checkpoint['input_size'])
+        input_size = checkpoint['input_size']
+        frequent_skills = checkpoint['frequent_skills']
+        scaler_mean = checkpoint['scaler_mean']
+        scaler_scale = checkpoint['scaler_scale']
+        
+        # Architecture du modèle
+        class SkillMatchNet(nn.Module):
+            def __init__(self, input_size):
+                super(SkillMatchNet, self).__init__()
+                self.network = nn.Sequential(
+                    nn.Linear(input_size, 128),
+                    nn.ReLU(),
+                    nn.Dropout(0.3),
+                    nn.Linear(128, 64),
+                    nn.ReLU(),
+                    nn.Dropout(0.3),
+                    nn.Linear(64, 1),
+                    nn.Sigmoid()
+                )
+            
+            def forward(self, x):
+                return self.network(x)
+        
+        model = SkillMatchNet(input_size)
         model.load_state_dict(checkpoint['model_state_dict'])
         model.eval()
         
-        return model, checkpoint
-    except Exception as e:
-        st.error(f"Erreur de chargement du modèle ML : {e}")
-        return None, None
-
-# Initialiser le Task Manager
-@st.cache_resource
-def load_task_manager():
-    """Charge le gestionnaire de tâches"""
-    return TaskManager()
-
-# Fonction de prédiction hybride
-def predict_hybrid(user_skills, years_experience, task_id, use_ml=True):
-    """
-    Prédiction hybride : Règles + ML
-    """
-    tm = load_task_manager()
-    
-    # 1. Calcul basé sur les règles
-    rule_result = tm.calculate_score(user_skills, years_experience, task_id)
-    
-    if rule_result['score'] == 0:
-        # Disqualifié par les règles
-        return rule_result
-    
-    # 2. Si qualifié, utiliser aussi le modèle ML
-    if use_ml:
-        model, checkpoint = load_ml_model()
+        return model, frequent_skills, scaler_mean, scaler_scale
         
-        if model is not None:
-            # Encoder pour le modèle ML
-            frequent_skills = checkpoint['frequent_skills']
-            scaler_mean = checkpoint['scaler_mean']
-            scaler_scale = checkpoint['scaler_scale']
-            
+    except Exception as e:
+        st.error(f"Erreur chargement modèle: {e}")
+        return None, None, None, None
+
+model, frequent_skills, scaler_mean, scaler_scale = load_model()
+
+# Liste des compétences
+ALL_SKILLS = frequent_skills if frequent_skills else []
+
+# ============================================================================
+# TASK MANAGER
+# ============================================================================
+
+task_manager = TaskManager()
+
+# ============================================================================
+# CANDIDATE MANAGER
+# ============================================================================
+
+candidate_manager = CandidateManager()
+
+# ============================================================================
+# EVALUATION FUNCTION
+# ============================================================================
+
+def evaluate_candidate(user_skills, user_years, task_id, model, task_manager, 
+                       frequent_skills, scaler_mean, scaler_scale):
+    """
+    Évalue un candidat avec le système hybride
+    
+    Returns:
+        dict avec score, breakdown, missing_skills
+    """
+    task = task_manager.get_task(task_id)
+    
+    if not task:
+        return {'score': 0, 'breakdown': {}, 'missing_skills': []}
+    
+    # Score basé sur les règles
+    rules_score, breakdown = task_manager.calculate_task_score(task, user_skills, user_years)
+    
+    # Score ML
+    ml_score = 0.0
+    if model and frequent_skills:
+        try:
             user_skills_set = set(user_skills)
             skills_vector = [1 if skill in user_skills_set else 0 for skill in frequent_skills]
-            years_norm = (years_experience - scaler_mean) / scaler_scale
-            
+            years_norm = (user_years - scaler_mean) / scaler_scale
             features = torch.FloatTensor([skills_vector + [years_norm]])
             
             with torch.no_grad():
                 ml_score = model(features).item()
-            
-            # Combiner intelligemment : prendre le MAX entre règles et hybride
-            # Cela évite que le ML tire le score vers le bas
-            hybrid_score = 0.6 * rule_result['score'] + 0.4 * ml_score
-            final_score = max(rule_result['score'], hybrid_score)
-            
-            rule_result['score'] = final_score
-            rule_result['breakdown']['ml_score'] = ml_score
-            rule_result['breakdown']['hybrid_score'] = hybrid_score
-            rule_result['breakdown']['final_strategy'] = 'rules' if final_score == rule_result['score'] else 'hybrid'
+        except Exception as e:
+            st.warning(f"Erreur ML: {e}")
+            ml_score = 0.0
     
-    return rule_result
+    # Score hybride
+    hybrid_score = 0.6 * rules_score + 0.4 * ml_score
+    
+    # Score final (stratégie adaptive)
+    final_score = max(rules_score, hybrid_score)
+    
+    # Mettre à jour le breakdown
+    breakdown['ml_score'] = ml_score
+    breakdown['hybrid_score'] = hybrid_score
+    breakdown['final_strategy'] = 'rules' if final_score == rules_score else 'hybrid'
+    
+    # Compétences manquantes
+    required = set(task.get('required_languages', []) + task.get('required_frameworks', []))
+    user_set = set(user_skills)
+    missing = list(required - user_set)
+    
+    return {
+        'score': final_score,
+        'breakdown': breakdown,
+        'missing_skills': missing
+    }
 
 # ============================================================================
-# INTERFACE PRINCIPALE
+# INTERFACE
 # ============================================================================
 
-# Header
-st.markdown('<h1 class="main-header">🎯 Skill Match Predictor</h1>', unsafe_allow_html=True)
-st.markdown('<p class="sub-header">Système hybride de matching intelligent (ML + Règles)</p>', unsafe_allow_html=True)
+st.title("🎯 Skill Match Predictor")
+st.markdown("**AI-powered developer skill assessment system**")
+st.markdown("---")
 
 # Tabs
-tab1, tab2, tab3 = st.tabs(["📊 Évaluation", "🎯 Gérer les Tâches", "📈 Statistiques"])
+tab1, tab2, tab3, tab4 = st.tabs([
+    "🎯 Évaluation", 
+    "📋 Gérer les Tâches", 
+    "📊 Statistiques",
+    "👥 Candidats"
+])
 
 # ============================================================================
 # TAB 1 : ÉVALUATION
 # ============================================================================
+
 with tab1:
-    col1, col2 = st.columns([1, 2])
+    st.header("🎯 Évaluation de Candidat")
+    
+    col1, col2 = st.columns([2, 1])
     
     with col1:
-        st.subheader("👤 Profil du Candidat")
-        
-        # Chargement des skills
-        model, checkpoint = load_ml_model()
-        all_skills = checkpoint['frequent_skills'] if checkpoint else []
-        
         selected_skills = st.multiselect(
-            "🔍 Compétences",
-            all_skills,
-            help="Tapez pour rechercher",
-            key="eval_skills"
+            "Compétences du candidat",
+            options=ALL_SKILLS,
+            default=[],
+            key="skills_select",
+            help="Sélectionnez toutes les compétences du candidat"
         )
-        
-        years_exp = st.slider(
-            "📅 Années d'expérience",
-            min_value=0,
-            max_value=30,
-            value=5,
-            key="eval_years"
-        )
-        
-        if selected_skills:
-            st.success(f"✅ {len(selected_skills)} compétences sélectionnées")
-        
-        st.markdown("---")
-        
-        # Sélection de la tâche
-        st.subheader("🎯 Tâche à Évaluer")
-        
-        tm = load_task_manager()
-        tasks = tm.get_all_tasks()
-        
-        task_options = {task['name']: task['id'] for task in tasks}
-        
-        selected_task_name = st.selectbox(
-            "Choisissez une tâche",
-            options=list(task_options.keys()),
-            key="eval_task"
-        )
-        
-        selected_task_id = task_options[selected_task_name]
-        task = tm.get_task(selected_task_id)
-        
-        if task:
-            st.info(f"📝 {task['description']}")
-            
-            with st.expander("🔍 Voir les requirements"):
-                st.write("**Requis:**", ", ".join(task['required_skills']))
-                if task['required_frameworks']:
-                    st.write("**Frameworks:**", ", ".join(task['required_frameworks']))
-                if task['preferred_skills']:
-                    st.write("**Bonus:**", ", ".join(task['preferred_skills']))
-                st.write(f"**Expérience min:** {task['min_years']} ans")
-        
-        st.markdown("---")
-        
-        use_ml = st.checkbox("🧠 Utiliser le modèle ML (hybride)", value=True)
-        
-        predict_button = st.button("🚀 Prédire la Capacité", type="primary", width='stretch')
     
     with col2:
-        st.subheader("📊 Résultat de l'Évaluation")
+        years_experience = st.slider(
+            "Années d'expérience",
+            min_value=0,
+            max_value=30,
+            value=3,
+            key="years_slider"
+        )
+    
+    # Sélection de la tâche
+    tasks = task_manager.get_all_tasks()
+    task_options = {task['name']: task['id'] for task in tasks}
+    
+    selected_task_name = st.selectbox(
+        "Tâche à évaluer",
+        options=list(task_options.keys()),
+        key="task_select"
+    )
+    selected_task = task_options[selected_task_name]
+    
+    # Bouton voir les requirements
+    if st.button("📋 Voir les Requirements", type="secondary"):
+        task_details = task_manager.get_task(selected_task)
         
-        if predict_button and selected_skills:
-            with st.spinner("Calcul en cours..."):
-                result = predict_hybrid(selected_skills, years_exp, selected_task_id, use_ml)
+        if task_details:
+            st.markdown("---")
+            st.markdown(f"### 📄 Détails du poste : {task_details['name']}")
+            
+            # Carte avec les infos
+            with st.container():
+                st.markdown("#### 🎯 Compétences Requises")
                 
-                # Affichage du score
-                score_pct = result['score'] * 100
+                col1, col2 = st.columns(2)
                 
-                if score_pct == 0:
-                    st.markdown(f"""
-                    <div class="danger-box">
-                        <h2>❌ NE PEUT PAS FAIRE LA TÂCHE</h2>
-                        <h1>{score_pct:.1f}%</h1>
-                        <p>{result['breakdown'].get('disqualified', 'Profil non qualifié')}</p>
-                    </div>
-                    """, unsafe_allow_html=True)
-                elif score_pct >= 70:
-                    st.markdown(f"""
-                    <div class="success-box">
-                        <h2>✅ PEUT FAIRE LA TÂCHE</h2>
-                        <h1>{score_pct:.1f}%</h1>
-                        <p>Ce candidat correspond bien au profil recherché</p>
-                    </div>
-                    """, unsafe_allow_html=True)
+                with col1:
+                    st.markdown("**Langages (Requis):**")
+                    for lang in task_details.get('required_languages', []):
+                        st.markdown(f"• ✅ {lang}")
+                    
+                    if task_details.get('preferred_languages'):
+                        st.markdown("**Langages (Bonus):**")
+                        for lang in task_details.get('preferred_languages', []):
+                            st.markdown(f"• ⭐ {lang}")
+                
+                with col2:
+                    st.markdown("**Frameworks (Requis):**")
+                    frameworks = task_details.get('required_frameworks', [])
+                    if frameworks:
+                        for fw in frameworks:
+                            st.markdown(f"• ✅ {fw}")
+                    else:
+                        st.markdown("• Aucun requis")
+                    
+                    if task_details.get('preferred_tools'):
+                        st.markdown("**Outils (Bonus):**")
+                        for tool in task_details.get('preferred_tools', []):
+                            st.markdown(f"• ⭐ {tool}")
+                
+                st.markdown("---")
+                
+                # Expérience
+                col1, col2 = st.columns(2)
+                with col1:
+                    st.metric(
+                        "Expérience Minimale",
+                        f"{task_details.get('min_years', 0)} ans"
+                    )
+                with col2:
+                    st.metric(
+                        "Expérience Préférée",
+                        f"{task_details.get('preferred_years', 3)} ans"
+                    )
+                
+                # Pondération
+                st.markdown("---")
+                st.markdown("#### ⚖️ Pondération des Critères")
+                
+                weights = task_details.get('weights', {})
+                
+                weight_data = [
+                    {"Critère": "Expérience", "Poids": f"{weights.get('experience', 0)*100:.0f}%"},
+                    {"Critère": "Compétences Requises", "Poids": f"{weights.get('required_skills', 0)*100:.0f}%"},
+                    {"Critère": "Frameworks", "Poids": f"{weights.get('frameworks', 0)*100:.0f}%"},
+                    {"Critère": "Compétences Bonus", "Poids": f"{weights.get('preferred_skills', 0)*100:.0f}%"},
+                    {"Critère": "Outils", "Poids": f"{weights.get('tools', 0)*100:.0f}%"},
+                ]
+                
+                st.table(weight_data)
+                
+                # Description du profil idéal
+                st.markdown("---")
+                st.markdown("#### 👤 Profil Idéal")
+                
+                ideal_profile = f"""
+Le candidat idéal pour ce poste possède :
+- **Langages requis :** {', '.join(task_details.get('required_languages', []))}
+- **Frameworks requis :** {', '.join(task_details.get('required_frameworks', [])) if task_details.get('required_frameworks') else 'Aucun'}
+- **Expérience :** Au moins {task_details.get('min_years', 0)} ans, idéalement {task_details.get('preferred_years', 3)} ans ou plus
+- **Bonus :** Connaissance de {', '.join(task_details.get('preferred_languages', []) + task_details.get('preferred_tools', []))} serait un plus
+                """
+                
+                st.info(ideal_profile)
+            
+            st.markdown("---")
+ 
+ 
+    # Bouton de prédiction
+    if st.button("🔮 Prédire", type="primary"):
+        
+        if not selected_skills:
+            st.error("❌ Veuillez sélectionner au moins une compétence")
+        else:
+            # Évaluation
+            result = evaluate_candidate(
+                user_skills=selected_skills,
+                user_years=years_experience,
+                task_id=selected_task,
+                model=model,
+                task_manager=task_manager,
+                frequent_skills=frequent_skills,
+                scaler_mean=scaler_mean,
+                scaler_scale=scaler_scale
+            )
+            
+            # Sauvegarder dans session_state
+            st.session_state.last_result = result
+            st.session_state.last_skills = selected_skills
+            st.session_state.last_years = years_experience
+            st.session_state.last_task = selected_task
+            
+            # Affichage du résultat
+            st.markdown("---")
+            st.markdown("### 🎯 Résultat de l'évaluation")
+            
+            score = result['score']
+            score_pct = score * 100
+            threshold = 70.0
+            delta = score_pct - threshold
+            
+            # Jauge de score
+            col1, col2, col3 = st.columns([2, 1, 1])
+            
+            with col1:
+                st.markdown(f"<h1 style='text-align: center; font-size: 72px;'>{score_pct:.1f}</h1>", 
+                           unsafe_allow_html=True)
+                
+                delta_color = "red" if delta < 0 else "green"
+                delta_icon = "▼" if delta < 0 else "▲"
+                st.markdown(f"<p style='text-align: center; color: {delta_color}; font-size: 24px;'>{delta_icon} {delta:.1f}</p>", 
+                           unsafe_allow_html=True)
+            
+            with col2:
+                st.markdown("### Score")
+                if score_pct >= 70:
+                    st.success("✅ Qualifié")
+                elif score_pct >= 50:
+                    st.warning("⚠️ Moyen")
                 else:
-                    st.markdown(f"""
-                    <div style="background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); 
-                                padding: 1.5rem; border-radius: 10px; color: white;">
-                        <h2>⚠️ PEUT PROBABLEMENT FAIRE LA TÂCHE</h2>
-                        <h1>{score_pct:.1f}%</h1>
-                        <p>Profil acceptable mais avec des lacunes</p>
-                    </div>
-                    """, unsafe_allow_html=True)
-                
-                # Jauge
-                fig = go.Figure(go.Indicator(
-                    mode="gauge+number+delta",
-                    value=score_pct,
-                    domain={'x': [0, 1], 'y': [0, 1]},
-                    title={'text': "Probabilité de Réussite"},
-                    delta={'reference': 70},
-                    gauge={
-                        'axis': {'range': [None, 100]},
-                        'bar': {'color': "darkblue"},
-                        'steps': [
-                            {'range': [0, 30], 'color': "#ff4757"},
-                            {'range': [30, 70], 'color': "#ffa502"},
-                            {'range': [70, 100], 'color': "#26de81"}
-                        ],
-                        'threshold': {
-                            'line': {'color': "red", 'width': 4},
-                            'thickness': 0.75,
-                            'value': 70
-                        }
-                    }
-                ))
-                
-                fig.update_layout(height=300)
-                st.plotly_chart(fig, width='stretch')
-                
-                # Breakdown
-                if 'disqualified' not in result['breakdown']:
-                    st.markdown("### 📊 Détails du Score")
-                    
-                    breakdown_df = []
-                    for key, value in result['breakdown'].items():
-                        # Gérer les valeurs numériques et non-numériques
-                        if isinstance(value, (int, float)):
-                            breakdown_df.append({
-                                'Critère': key.replace('_', ' ').title(),
-                                'Score': value,
-                                'Pourcentage': f"{value*100:.1f}%"
-                            })
-                        else:
-                            # Pour les valeurs textuelles (ex: 'rules', 'hybrid')
-                            breakdown_df.append({
-                                'Critère': key.replace('_', ' ').title(),
-                                'Score': '-',
-                                'Pourcentage': str(value)
-                            })
-                    
-                    st.dataframe(breakdown_df, width='stretch')
-                
-                # Skills manquantes
-                if result['missing_skills']:
-                    st.markdown("### 💡 Compétences Suggérées")
-                    st.info("Pour améliorer le score, acquérir : " + ", ".join(result['missing_skills']))
+                    st.error("❌ Non qualifié")
+            
+            with col3:
+                st.markdown("### Seuil")
+                st.info(f"🎯 {threshold}%")
+            
+            # Détails du breakdown
+            st.markdown("---")
+            st.markdown("### 📊 Détails du Score")
+            
+            breakdown = result['breakdown']
+            
+            breakdown_data = []
+            for key, value in breakdown.items():
+                if key == 'matched_required':
+                    breakdown_data.append({
+                        'Critère': 'Matched Required',
+                        'Score': '-',
+                        'Pourcentage': value
+                    })
+                elif isinstance(value, (int, float)):
+                    breakdown_data.append({
+                        'Critère': key.replace('_', ' ').title(),
+                        'Score': f"{value:.3f}" if value < 1 else f"{value:.1f}",
+                        'Pourcentage': f"{value*100:.1f}%" if value < 1 else value
+                    })
+                else:
+                    breakdown_data.append({
+                        'Critère': key.replace('_', ' ').title(),
+                        'Score': '-',
+                        'Pourcentage': str(value)
+                    })
+            
+            st.table(breakdown_data)
+            
+            # Compétences manquantes
+            if result['missing_skills']:
+                st.markdown("### ❌ Compétences manquantes")
+                st.error(", ".join(result['missing_skills']))
+    
+    # ========================================================================
+    # ENREGISTREMENT DU CANDIDAT (en dehors du bloc if button)
+    # ========================================================================
+    
+    if st.session_state.last_result is not None:
+        st.markdown("---")
+        st.subheader("💾 Enregistrer ce candidat")
+        
+        candidate_name = st.text_input(
+            "Nom du candidat",
+            placeholder="Ex: Jean Dupont",
+            key="candidate_name"
+        )
+        
+        col1, col2 = st.columns([1, 3])
+        
+        with col1:
+            if st.button("📝 Enregistrer", type="secondary"):
+                if not candidate_name or candidate_name.strip() == "":
+                    st.error("❌ Veuillez entrer un nom")
+                else:
+                    try:
+                        result = st.session_state.last_result
+                        task_name = task_manager.get_task(st.session_state.last_task)['name']
+                        
+                        candidate_id = candidate_manager.add_candidate(
+                            name=candidate_name.strip(),
+                            skills=st.session_state.last_skills,
+                            years_experience=st.session_state.last_years,
+                            task_id=st.session_state.last_task,
+                            task_name=task_name,
+                            score=result['score'],
+                            breakdown=result['breakdown']
+                        )
+                        st.success(f"✅ Candidat enregistré avec l'ID: {candidate_id}")
+                        st.balloons()
+                    except Exception as e:
+                        st.error(f"❌ Erreur: {e}")
 
 # ============================================================================
 # TAB 2 : GESTION DES TÂCHES
 # ============================================================================
+
 with tab2:
-    st.subheader("🎯 Gestionnaire de Tâches")
+    st.header("📋 Gestion des Tâches")
     
     subtab1, subtab2 = st.tabs(["📋 Liste des Tâches", "➕ Créer une Tâche"])
     
     with subtab1:
-        tm = load_task_manager()
-        tasks = tm.get_all_tasks()
+        st.subheader("Tâches disponibles")
         
-        for idx, task in enumerate(tasks):
-            with st.expander(f"🎯 {task['name']}", expanded=False):
-                col1, col2 = st.columns([3, 1])
-                
-                with col1:
-                    st.write(f"**Description:** {task['description']}")
+        tasks = task_manager.get_all_tasks()
+        
+        if not tasks:
+            st.info("Aucune tâche disponible")
+        else:
+            for task in tasks:
+                with st.expander(f"**{task['name']}**", expanded=False):
                     st.write(f"**ID:** `{task['id']}`")
-                    st.write(f"**Skills requis:** {', '.join(task['required_skills'])}")
-                    if task['required_frameworks']:
-                        st.write(f"**Frameworks:** {', '.join(task['required_frameworks'])}")
-                    st.write(f"**Expérience:** {task['min_years']}-{task['preferred_years']} ans")
+                    st.write(f"**Langages requis:** {', '.join(task.get('required_languages', []))}")
+                    st.write(f"**Frameworks requis:** {', '.join(task.get('required_frameworks', []))}")
+                    st.write(f"**Expérience min:** {task.get('min_years', 0)} ans")
                     
-                    # Afficher les poids
-                    st.caption("**Pondération:**")
-                    weights_str = " | ".join([f"{k}: {v*100:.0f}%" for k, v in task['weights'].items()])
-                    st.caption(weights_str)
-                
-                with col2:
-                    if st.button("🗑️ Supprimer", key=f"delete_task_{idx}_{task['id']}"):
-                        tm.delete_task(task['id'])
-                        st.success("Tâche supprimée!")
-                        st.rerun()
+                    if st.button(f"🗑️ Supprimer", key=f"delete_{task['id']}"):
+                        if task_manager.delete_task(task['id']):
+                            st.success("✅ Tâche supprimée")
+                            st.rerun()
     
     with subtab2:
-        st.markdown("### ➕ Créer une Nouvelle Tâche")
+        st.subheader("Créer une nouvelle tâche")
         
-        st.info("💡 **Conseils :** Définissez clairement les compétences requises vs préférées pour un scoring pertinent")
+        task_name = st.text_input("Nom de la tâche", key="new_task_name")
         
-        with st.form("create_task_form"):
-            new_name = st.text_input(
-                "Nom de la tâche *", 
-                placeholder="ex: Backend Developer Python",
-                help="Nom unique et descriptif de la tâche"
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            req_langs = st.multiselect(
+                "Langages requis",
+                options=ALL_SKILLS,
+                key="req_langs"
             )
             
-            new_desc = st.text_area(
-                "Description *", 
-                placeholder="Développer des APIs REST avec Python...",
-                help="Description claire de ce que le candidat devra faire",
-                height=100
+            req_frameworks = st.multiselect(
+                "Frameworks requis",
+                options=ALL_SKILLS,
+                key="req_frameworks"
+            )
+        
+        with col2:
+            pref_langs = st.multiselect(
+                "Langages préférés (bonus)",
+                options=ALL_SKILLS,
+                key="pref_langs"
             )
             
-            all_skills = checkpoint['frequent_skills'] if checkpoint else []
-            
-            st.markdown("#### 📌 Compétences REQUISES")
-            st.caption("⚠️ Sans ces compétences, le candidat sera disqualifié (score = 0%)")
-            new_required = st.multiselect(
-                "Sélectionnez les skills obligatoires", 
-                all_skills, 
-                key="new_req",
-                help="Au moins une compétence requise est nécessaire"
+            tools = st.multiselect(
+                "Outils (bonus)",
+                options=ALL_SKILLS,
+                key="tools"
             )
-            
-            st.markdown("#### 🌟 Compétences PRÉFÉRÉES (bonus)")
-            st.caption("✨ Ces compétences améliorent le score mais ne sont pas obligatoires")
-            new_preferred = st.multiselect(
-                "Sélectionnez les skills bonus", 
-                all_skills, 
-                key="new_pref"
-            )
-            
-            st.markdown("#### 🛠️ Frameworks REQUIS")
-            st.caption("⚠️ Au moins un framework de cette liste est requis")
-            new_frameworks = st.multiselect(
-                "Sélectionnez les frameworks", 
-                all_skills, 
-                key="new_fw",
-                help="Si vide, aucun framework n'est requis"
-            )
-            
-            st.markdown("#### 🔧 Outils BONUS")
-            new_tools = st.multiselect(
-                "Sélectionnez les outils bonus", 
-                all_skills, 
-                key="new_tools"
-            )
-            
-            st.markdown("#### 📅 Expérience")
-            col1, col2 = st.columns(2)
-            with col1:
-                new_min_years = st.number_input(
-                    "Minimum (ans) *", 
-                    min_value=0, 
-                    max_value=20, 
-                    value=2,
-                    help="Expérience minimum requise"
+        
+        min_years = st.number_input("Expérience minimale (ans)", min_value=0, max_value=30, value=2)
+        pref_years = st.number_input("Expérience préférée (ans)", min_value=0, max_value=30, value=5)
+        
+        if st.button("➕ Créer la tâche", type="primary"):
+            if not task_name:
+                st.error("❌ Nom requis")
+            elif not req_langs:
+                st.error("❌ Au moins un langage requis")
+            else:
+                task_id = task_manager.create_task(
+                    name=task_name,
+                    required_languages=req_langs,
+                    preferred_languages=pref_langs,
+                    required_frameworks=req_frameworks,
+                    preferred_tools=tools,
+                    min_years=min_years,
+                    preferred_years=pref_years
                 )
-            with col2:
-                new_pref_years = st.number_input(
-                    "Préférée (ans)", 
-                    min_value=0, 
-                    max_value=30, 
-                    value=5,
-                    help="Expérience idéale pour un score optimal"
-                )
-            
-            st.markdown("---")
-            submitted = st.form_submit_button("✅ Créer la Tâche", type="primary")
-            
-            if submitted:
-                # Validation
-                errors = []
-                
-                if not new_name or not new_name.strip():
-                    errors.append("❌ Le nom de la tâche est obligatoire")
-                
-                if not new_desc or not new_desc.strip():
-                    errors.append("❌ La description est obligatoire")
-                
-                if not new_required or len(new_required) == 0:
-                    errors.append("❌ Au moins une compétence requise doit être sélectionnée")
-                
-                if new_min_years > new_pref_years:
-                    errors.append("❌ L'expérience minimum ne peut pas être supérieure à l'expérience préférée")
-                
-                # Vérifier que le nom n'existe pas déjà
-                tm = load_task_manager()
-                task_id = new_name.lower().replace(' ', '_').replace('-', '_')
-                if tm.get_task(task_id):
-                    errors.append(f"❌ Une tâche avec ce nom existe déjà (ID: {task_id})")
-                
-                if errors:
-                    for error in errors:
-                        st.error(error)
-                else:
-                    # Création de la tâche
-                    try:
-                        tm.create_task(
-                            name=new_name.strip(),
-                            description=new_desc.strip(),
-                            required_skills=new_required,
-                            preferred_skills=new_preferred,
-                            required_frameworks=new_frameworks,
-                            preferred_tools=new_tools,
-                            min_years=new_min_years,
-                            preferred_years=new_pref_years
-                        )
-                        st.success(f"✅ Tâche '{new_name}' créée avec succès!")
-                        st.balloons()
-                        st.info("🔄 Rechargez la page pour voir la nouvelle tâche dans la liste")
-                    except Exception as e:
-                        st.error(f"❌ Erreur lors de la création : {str(e)}")
+                st.success(f"✅ Tâche créée: {task_id}")
+                st.rerun()
 
 # ============================================================================
 # TAB 3 : STATISTIQUES
 # ============================================================================
+
 with tab3:
-    st.subheader("📈 Statistiques du Système")
+    st.header("📊 Statistiques du Système")
     
-    tm = load_task_manager()
-    tasks = tm.get_all_tasks()
+    tasks = task_manager.get_all_tasks()
     
     col1, col2, col3 = st.columns(3)
     
@@ -480,9 +519,257 @@ with tab3:
         st.metric("Tâches disponibles", len(tasks))
     
     with col2:
-        model, checkpoint = load_ml_model()
-        if checkpoint:
-            st.metric("Skills dans le modèle", len(checkpoint['frequent_skills']))
+        st.metric("Compétences reconnues", len(ALL_SKILLS))
     
     with col3:
-        st.metric("Modèle ML", "✅ Chargé" if model else "❌ Non disponible")
+        status = "✅ Chargé" if model else "❌ Erreur"
+        st.metric("Modèle ML", status)
+
+# ============================================================================
+# TAB 4 : CANDIDATS
+# ============================================================================
+
+with tab4:
+    st.header("👥 Gestion des Candidats")
+    
+    subtab1, subtab2, subtab3 = st.tabs([
+        "📋 Liste des Candidats",
+        "⚖️ Comparer",
+        "📊 Statistiques"
+    ])
+    
+    # ========================================================================
+    # SOUS-TAB 1 : LISTE
+    # ========================================================================
+    
+    with subtab1:
+        st.subheader("📋 Liste de tous les candidats")
+        
+        candidates = candidate_manager.get_all_candidates()
+        
+        if not candidates:
+            st.info("Aucun candidat enregistré.")
+        else:
+            st.write(f"**Total: {len(candidates)} candidat(s)**")
+            
+            # Filtres
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                task_filter = st.selectbox(
+                    "Filtrer par tâche",
+                    ["Toutes"] + list(set(c['task_name'] for c in candidates)),
+                    key="task_filter_list"
+                )
+            
+            with col2:
+                sort_by = st.selectbox(
+                    "Trier par",
+                    ["Score (décroissant)", "Score (croissant)", "Date (récent)", "Nom"],
+                    key="sort_by"
+                )
+            
+            # Appliquer filtres
+            filtered = candidates
+            if task_filter != "Toutes":
+                filtered = [c for c in filtered if c['task_name'] == task_filter]
+            
+            # Appliquer tri
+            if sort_by == "Score (décroissant)":
+                filtered.sort(key=lambda x: x['score'], reverse=True)
+            elif sort_by == "Score (croissant)":
+                filtered.sort(key=lambda x: x['score'])
+            elif sort_by == "Date (récent)":
+                filtered.sort(key=lambda x: x['timestamp'], reverse=True)
+            elif sort_by == "Nom":
+                filtered.sort(key=lambda x: x['name'])
+            
+            st.markdown("---")
+            
+            # Afficher
+            for i, candidate in enumerate(filtered):
+                score_pct = candidate['score'] * 100
+                color = "🟢" if score_pct >= 70 else "🟡" if score_pct >= 50 else "🔴"
+                
+                with st.expander(
+                    f"{color} **{candidate['name']}** - {score_pct:.1f}% - {candidate['task_name']}",
+                    expanded=(i == 0)
+                ):
+                    col1, col2, col3 = st.columns([2, 2, 1])
+                    
+                    with col1:
+                        st.write("**Informations**")
+                        st.write(f"• ID: `{candidate['id']}`")
+                        st.write(f"• Expérience: {candidate['years_experience']} ans")
+                        st.write(f"• Date: {candidate['timestamp']}")
+                    
+                    with col2:
+                        st.write("**Compétences**")
+                        skills_str = ', '.join(candidate['skills'][:8])
+                        if len(candidate['skills']) > 8:
+                            skills_str += f" +{len(candidate['skills']) - 8}"
+                        st.write(skills_str)
+                    
+                    with col3:
+                        st.metric("Score", f"{score_pct:.1f}%")
+                    
+                    # Breakdown
+                    st.markdown("**Détails:**")
+                    breakdown = candidate['breakdown']
+                    
+                    details = []
+                    for key, value in breakdown.items():
+                        if isinstance(value, (int, float)) and key != 'matched_required':
+                            details.append({
+                                'Critère': key.replace('_', ' ').title(),
+                                'Score': f"{value:.3f}",
+                                'Pct': f"{value*100:.1f}%"
+                            })
+                    
+                    if details:
+                        st.table(details)
+                    
+                    if st.button(f"🗑️ Supprimer", key=f"del_cand_{candidate['id']}"):
+                        if candidate_manager.delete_candidate(candidate['id']):
+                            st.success("✅ Supprimé")
+                            st.rerun()
+    
+    # ========================================================================
+    # SOUS-TAB 2 : COMPARAISON
+    # ========================================================================
+    
+    with subtab2:
+        st.subheader("⚖️ Comparer des candidats")
+        
+        candidates = candidate_manager.get_all_candidates()
+        
+        if len(candidates) < 2:
+            st.info("Minimum 2 candidats requis.")
+        else:
+            candidate_options = {
+                f"{c['name']} ({c['task_name']}, {c['score']*100:.1f}%)": c['id'] 
+                for c in candidates
+            }
+            
+            selected_for_comparison = st.multiselect(
+                "Sélectionnez 2 ou 3 candidats",
+                options=list(candidate_options.keys()),
+                max_selections=3,
+                key="compare_select"
+            )
+            
+            if len(selected_for_comparison) >= 2:
+                selected_ids = [candidate_options[name] for name in selected_for_comparison]
+                compared = candidate_manager.compare_candidates(selected_ids)
+                
+                st.markdown("---")
+                st.subheader("📊 Résultats")
+                
+                # Tableau comparatif
+                cols = st.columns(len(compared))
+                
+                for i, candidate in enumerate(compared):
+                    with cols[i]:
+                        if i == 0:
+                            st.markdown("### 🏆")
+                        
+                        st.markdown(f"### {candidate['name']}")
+                        st.metric("Score", f"{candidate['score']*100:.1f}%")
+                        st.write(f"**Exp:** {candidate['years_experience']} ans")
+                        st.write(f"**Tâche:** {candidate['task_name']}")
+                        st.write(f"**Skills:** {len(candidate['skills'])}")
+                
+                # Graphique radar
+                st.markdown("---")
+                st.subheader("📈 Comparaison visuelle")
+                
+                categories = ['Expérience', 'Skills Requis', 'Frameworks', 'Skills Préf.', 'Outils']
+                
+                fig = go.Figure()
+                
+                for candidate in compared:
+                    breakdown = candidate['breakdown']
+                    values = [
+                        breakdown.get('experience', 0) * 100,
+                        breakdown.get('required_skills', 0) * 100,
+                        breakdown.get('frameworks', 0) * 100,
+                        breakdown.get('preferred_skills', 0) * 100,
+                        breakdown.get('tools', 0) * 100
+                    ]
+                    
+                    fig.add_trace(go.Scatterpolar(
+                        r=values,
+                        theta=categories,
+                        fill='toself',
+                        name=candidate['name']
+                    ))
+                
+                fig.update_layout(
+                    polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
+                    showlegend=True,
+                    height=500
+                )
+                
+                st.plotly_chart(fig, use_container_width=True)
+                
+                # Recommandation
+                best = compared[0]
+                st.success(f"🏆 **Meilleur:** {best['name']} avec {best['score']*100:.1f}%")
+    
+    # ========================================================================
+    # SOUS-TAB 3 : STATISTIQUES
+    # ========================================================================
+    
+    with subtab3:
+        st.subheader("📊 Statistiques globales")
+        
+        stats = candidate_manager.get_statistics()
+        
+        if stats['total'] == 0:
+            st.info("Aucune donnée.")
+        else:
+            col1, col2, col3 = st.columns(3)
+            
+            with col1:
+                st.metric("Total", stats['total'])
+            
+            with col2:
+                st.metric("Moy", f"{stats['average_score']*100:.1f}%")
+            
+            with col3:
+                best = stats['best_candidate']
+                st.metric("Best", f"{best['score']*100:.1f}%")
+            
+            st.markdown("---")
+            st.subheader("🏆 Meilleur candidat")
+            st.write(format_candidate_for_display(best))
+            
+            st.markdown("---")
+            st.subheader("📈 Distribution par tâche")
+            
+            tasks_count = stats['tasks_count']
+            
+            fig = go.Figure(data=[
+                go.Bar(x=list(tasks_count.keys()), y=list(tasks_count.values()))
+            ])
+            fig.update_layout(title="Candidats par tâche", height=400)
+            st.plotly_chart(fig, use_container_width=True)
+            
+            st.markdown("---")
+            st.subheader("📊 Distribution des scores")
+            
+            candidates = candidate_manager.get_all_candidates()
+            scores = [c['score'] * 100 for c in candidates]
+            
+            fig = go.Figure(data=[go.Histogram(x=scores, nbinsx=10)])
+            fig.update_layout(
+                title="Distribution des scores",
+                xaxis_title="Score (%)",
+                yaxis_title="Nombre",
+                height=400
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+# Footer
+st.markdown("---")
+st.markdown("**Skill Match Predictor** | Ahmed Abidhiaf & Alaeddine Gaaloul | Aivancity 2026")
